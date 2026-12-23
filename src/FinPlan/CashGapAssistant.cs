@@ -27,7 +27,7 @@ internal static class CashGapAssistant
     public static void Map(WebApplication app, DemoStore store, FileJobs jobs, RecognitionTools tools, string token, string output)
     {
         var plans = new ConcurrentDictionary<string, PendingAction>();
-        var chat = new AssistantChat(output);
+        var chat = new AssistantChat(output, jobs);
         app.MapGet("/api/assistant/chats", (HttpContext context, string? chatId) => ChatEndpoint(context, false, () =>
         {
             var chats = chat.List();
@@ -75,8 +75,19 @@ internal static class CashGapAssistant
             RemovePlans(chatId);
             return Results.Json(new { turns = Array.Empty<AssistantChat.Message>() });
         }));
-        app.MapGet("/api/assistant/chats/{chatId}/exports/{turnId}", (HttpContext context, string chatId, string turnId) =>
-            ChatEndpoint(context, false, () =>
+        app.MapMethods("/api/assistant/chats/{chatId}/exports/{turnId}", ["GET", "POST"],
+            async Task<IResult> (HttpContext context, string chatId, string turnId) =>
+        {
+            // A browser's download manager can submit a form, but cannot attach our custom header.
+            if (HttpMethods.IsPost(context.Request.Method))
+            {
+                if (context.Request.ContentLength is not (> 0 and <= 256) ||
+                    !context.Request.HasFormContentType || !context.Request.ContentType!.StartsWith("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase))
+                    return Results.BadRequest();
+                var form = await context.Request.ReadFormAsync(context.RequestAborted);
+                context.Request.Headers["X-FinPlan-Token"] = form["token"];
+            }
+            return ChatEndpoint(context, false, () =>
             {
                 var message = ReadChat(chatId).Turns.FirstOrDefault(turn => turn.Message.Id == turnId)?.Message;
                 if (message?.Export is not { } export || chat.OpenExport(chatId, turnId) is not { } file)
@@ -84,7 +95,8 @@ internal static class CashGapAssistant
                 var type = export.Format == "csv" ? "text/csv; charset=utf-8"
                     : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
                 return Results.File(file, type, export.FileName);
-            }));
+            });
+        });
         app.MapPost("/api/assistant", async Task<IResult> (HttpContext context) => await Handle(context, false));
         app.MapPost("/api/assistant/confirm", async Task<IResult> (HttpContext context) => await Handle(context, true));
 
@@ -167,10 +179,23 @@ internal static class CashGapAssistant
                     if (!AssistantIntent.CanExport(intent))
                         return Reply(new AssistantReply("Выберите данные для выгрузки",
                             "Можно выгрузить календарь, обязательства, ДДС или ОПиУ. Например, «Выгрузи ДДС в CHF в Excel»."), intent);
-                    var file = AssistantExport.Build(snapshot, intent, cutoff, end, intent.ExportFormat, context.RequestAborted);
+                    if (data.Corpus is not null && intent.Operation is "obligations" or "overdue" && CorpusApi.ExactObligationNumber(intent.Query) is null)
+                    {
+                        var jobId = Guid.NewGuid().ToString("N");
+                        var pending = new AssistantReply("Формирую файл", "Можно продолжать работу. Когда файл будет готов, здесь появится кнопка скачивания.");
+                        // The worker takes chat.Gate before publishing. Reserve a slot before changing history.
+                        try { QueueExport(jobs, store, chat, jobId, conversation.Id, snapshot.Id, intent, cutoff, end, edits); }
+                        catch (GenerationBusyException) { return Problem("Очередь заполнена. Повторите запрос позже.", 409); }
+                        AssistantChat.Conversation saved;
+                        try { saved = chat.Append(conversation, snapshot.Id, text, request.Cutoff, request.ForecastEnd, pending, intent, jobId: jobId); }
+                        catch { jobs.Cancel(jobId); throw; }
+                        var turns = Messages(saved).ToArray();
+                        return Results.Json(new { answer = turns[^1].Answer, title = saved.Title, turns });
+                    }
+                    using var file = AssistantExport.Build(snapshot, intent, cutoff, end, intent.ExportFormat,
+                        context.RequestAborted, chat.ExportDirectory(conversation.Id));
                     CheckDataset(snapshot.Id);
-                    return Reply(new AssistantReply("Выгрузка готова", file.Description,
-                        [new("Строк данных", file.RowCount.ToString("N0", CultureInfo.GetCultureInfo("ru-RU")))]), intent, file);
+                    return Reply(ExportReady(file), intent, file);
                 }
                 if (intent.Operation == "cash_gap")
                 {
@@ -236,10 +261,51 @@ internal static class CashGapAssistant
         {
             if (id != store.Current.Id) throw new InvalidRequest("Набор данных сменился. Обновите страницу.", 409);
         }
+
+        IEnumerable<AssistantChat.Message> Messages(AssistantChat.Conversation conversation)
+        {
+            foreach (var turn in conversation.Turns)
+            {
+                var message = turn.Message;
+                if (message.ExportPending && message.JobId is { } id)
+                {
+                    var job = jobs.Get(id);
+                    if (job is null || job.State is "cancelled" or "failed")
+                    {
+                        var answer = job?.State == "cancelled" ? new AssistantReply("Выгрузка отменена", "Файл не сохранён.")
+                            : new AssistantReply("Не удалось создать файл", job?.Error ?? "Повторите запрос.");
+                        message = message with { ExportPending = false, Answer = JsonSerializer.SerializeToElement(answer, JsonSerializerOptions.Web) };
+                    }
+                }
+                yield return message;
+            }
+        }
     }
 
-    private static IEnumerable<AssistantChat.Message> Messages(AssistantChat.Conversation conversation) =>
-        conversation.Turns.Select(turn => turn.Message);
+    private static AssistantReply ExportReady(AssistantExportFile file) => new("Выгрузка готова", file.Description,
+        [new("Строк данных", file.RowCount.ToString("N0", CultureInfo.GetCultureInfo("ru-RU")))]);
+
+    // Do not retain the HTTP context, chat history or dataset in the job queue.
+    private static void QueueExport(FileJobs jobs, DemoStore store, AssistantChat chat, string jobId, string chatId,
+        string datasetId, Intent intent, DateOnly cutoff, DateOnly end, List<Operation> edits)
+    {
+        jobs.Enqueue(jobId, "export", async (_, cancellation) =>
+        {
+            var snapshot = store.Load(datasetId);
+            if (edits.Count > 0) CorpusApi.ApplyEdits(snapshot.Data, edits);
+            using var file = AssistantExport.Build(snapshot, intent, cutoff, end, intent.ExportFormat, cancellation, chat.ExportDirectory(chatId));
+            var bytes = new FileInfo(file.Path).Length;
+            await chat.Gate.WaitAsync(cancellation);
+            try
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (store.Current.Id != datasetId) throw new InvalidDataException("Набор данных сменился. Повторите запрос.");
+                chat.FinishExport(chatId, jobId, ExportReady(file), file);
+            }
+            finally { chat.Gate.Release(); }
+            return new FileJobResult(Bytes: bytes);
+        });
+    }
 
     private static object CashGap(Dataset data, Intent intent, DateOnly end)
     {

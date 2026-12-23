@@ -125,7 +125,35 @@
     });
   }
 
+  let exportTimer;
+  async function refreshExports() {
+    const id = chatId;
+    const previous = turns;
+    try {
+      if (busy) return;
+      const data = await chatRequest(chatsPath + '?chatId=' + encodeURIComponent(id));
+      if (busy || turns !== previous || data.chatId !== id) return;
+      const completed = data.turns.filter(t => !t.exportPending && previous.some(p => p.id === t.id && p.exportPending));
+      if (!completed.length) return;
+      turns = data.turns;
+      const active = completed.find(t => t.id === activeTurn);
+      if (active) showAnswer(active.answer, active, () => false, active);
+      renderHistory();
+    } catch {
+      if (!busy && turns === previous && id === chatId)
+        setStatus('Проверяю связь с сервером для получения файла…', true);
+    } finally {
+      scheduleExports();
+    }
+  }
+
+  function scheduleExports() {
+    clearTimeout(exportTimer);
+    if (turns.some(t => t.exportPending)) exportTimer = setTimeout(refreshExports, 1500);
+  }
+
   function renderHistory(pendingQuestion) {
+    scheduleExports();
     history.replaceChildren();
     for (const turn of turns) {
       appendMessage('user', turn.question);
@@ -159,24 +187,30 @@
     button.className = 'assistant-download';
     button.textContent = turn.export.format === 'csv' ? 'Скачать CSV' : 'Скачать Excel';
     const path = `${chatsPath}/${encodeURIComponent(chatId)}/exports/${encodeURIComponent(turn.id)}`;
-    button.onclick = async () => {
-      button.disabled = true;
-      try {
-        const response = await fetch(path, { cache: 'no-store', headers: { 'X-FinPlan-Token': runtime.token } });
-        if (!response.ok) await checked(response);
-        const url = URL.createObjectURL(await response.blob());
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = turn.export.fileName;
-        document.body.append(link);
-        link.click();
-        link.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-      } catch (error) {
-        setStatus(error.message || 'Не удалось скачать файл.', true);
-      } finally {
-        button.disabled = false;
-      }
+    button.onclick = () => {
+      // Let the browser stream the attachment to disk. Never put the access token in a URL.
+      const frame = document.createElement('iframe');
+      frame.hidden = true;
+      frame.name = 'download-' + turn.id;
+      document.body.append(frame);
+      frame.onload = () => {
+        if (frame.contentWindow.location.href === 'about:blank') return;
+        setStatus('Не удалось скачать файл. Проверьте историю чата.', true);
+        frame.remove();
+      };
+      const request = document.createElement('form');
+      request.method = 'post';
+      request.target = frame.name;
+      request.action = path;
+      const token = document.createElement('input');
+      token.type = 'hidden';
+      token.name = 'token';
+      token.value = runtime.token;
+      request.append(token);
+      document.body.append(request);
+      request.submit();
+      request.remove();
+      setTimeout(() => frame.remove(), 60000);
     };
     return button;
   }
@@ -204,6 +238,7 @@
     submit.disabled = clear.disabled = busy || !chatId;
     newChat.disabled = busy;
     chatList.querySelectorAll('button').forEach(button => { button.disabled = busy; });
+    if (!busy && restorePending) restoreChat();
   }
 
   function renderChats() {
@@ -294,17 +329,32 @@
     }
   }
 
-  function displayChat(data) {
-    ({ chats, turns, chatId } = data);
+  // Keep the last history entry if Back or Forward is used during an outstanding request.
+  let restorePending = false;
+  function restoreChat() {
+    restorePending = busy;
+    if (busy) return;
+    const id = new URLSearchParams(location.search).get('chat');
+    if (!chatId || (id && id !== chatId)) selectChat(id, false, false);
+    else if (!id) updateChatUrl();
+  }
+
+  function updateChatUrl() {
+    if (restorePending) return;
     const url = new URL(location.href);
     if (chatId) url.searchParams.set('chat', chatId);
     else url.searchParams.delete('chat');
     window.history.replaceState(window.history.state, '', url);
+  }
+
+  function displayChat(data) {
+    ({ chats, turns, chatId } = data);
+    updateChatUrl();
     question.value = '';
     resetAnswer();
     renderChats();
     renderHistory();
-    const lastJob = turns.findLast(turn => turn.jobId);
+    const lastJob = turns.findLast(turn => turn.jobId && !turn.exportPending && !turn.export);
     if (lastJob) watchJob(lastJob.jobId);
   }
 
@@ -318,6 +368,7 @@
       setStatus('');
       if (focus) question.focus({ preventScroll: true });
     } catch (error) {
+      if (chatId) updateChatUrl();
       setStatus(error.message, true);
     } finally {
       setBusy(false);
@@ -469,7 +520,8 @@
   chatCancel.onclick = () => chatDialog.close();
   chatName.oninput = () => chatName.setCustomValidity('');
   newChat.onclick = () => selectChat(undefined, true);
-  selectChat(new URLSearchParams(location.search).get('chat'), false, false);
+  window.addEventListener('popstate', restoreChat);
+  restoreChat();
 
   clear.onclick = async () => {
     if (clear.disabled || !window.confirm('Очистить историю этого чата?')) return;

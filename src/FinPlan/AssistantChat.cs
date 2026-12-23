@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace FinPlan;
 
-internal sealed class AssistantChat(string output)
+internal sealed class AssistantChat(string output, FileJobs jobs)
 {
     internal const string InitialId = "initial";
     private const int MaxTurns = 100;
@@ -13,7 +13,7 @@ internal sealed class AssistantChat(string output)
     internal SemaphoreSlim Gate { get; } = new(1, 1);
 
     internal sealed record Message(string Id, string DatasetId, string Question, string Cutoff, string ForecastEnd,
-        JsonElement Answer, string? Outcome = null, string? JobId = null, Download? Export = null);
+        JsonElement Answer, string? Outcome = null, string? JobId = null, Download? Export = null, bool ExportPending = false);
     internal sealed record Download(string FileName, string Format);
     internal sealed record Turn(Message Message, Intent? Context);
     internal sealed record Conversation(string Id, string? Title, Turn[] Turns);
@@ -60,35 +60,54 @@ internal sealed class AssistantChat(string output)
     }
 
     internal Conversation Append(Conversation conversation, string datasetId, string question, string cutoff, string end,
-        object answer, Intent? context, AssistantExportFile? export = null, string? format = null)
+        object answer, Intent? context, AssistantExportFile? export = null, string? format = null, string? jobId = null)
     {
         if (export is not null && format is not ("csv" or "xlsx")) throw new ArgumentOutOfRangeException(nameof(format));
         var message = new Message(Guid.NewGuid().ToString("N"), datasetId, question, cutoff, end,
-            JsonSerializer.SerializeToElement(answer, Json),
+            JsonSerializer.SerializeToElement(answer, Json), JobId: jobId, ExportPending: jobId is not null,
             Export: export is null ? null : new(export.FileName, format!));
         var turns = conversation.Turns.TakeLast(MaxTurns - 1).Append(new(message, context)).ToArray();
         var updated = conversation with { Title = conversation.Title ?? question, Turns = turns };
         lock (sync)
         {
-            var exportPath = export is null ? null : ExportPath(conversation.Id, message.Id);
-            try
-            {
-                if (exportPath is not null)
-                {
-                    Directory.CreateDirectory(ExportDirectory(conversation.Id));
-                    File.WriteAllBytes(exportPath, export!.Bytes);
-                }
-                Write(updated);
-            }
-            catch
-            {
-                if (exportPath is not null) TryDeleteFile(exportPath);
-                throw;
-            }
+            Publish(updated, message, export);
             foreach (var expired in conversation.Turns.SkipLast(MaxTurns - 1))
+            {
+                CancelExport(expired.Message);
                 if (expired.Message.Export is not null) TryDeleteFile(ExportPath(conversation.Id, expired.Message.Id));
+            }
         }
         return updated;
+    }
+
+    internal void FinishExport(string chatId, string jobId, AssistantReply answer, AssistantExportFile file)
+    {
+        lock (sync)
+        {
+            var current = Read(chatId);
+            var index = current is null ? -1 : Array.FindIndex(current.Turns, t => t.Message.ExportPending && t.Message.JobId == jobId);
+            if (index < 0) throw new InvalidOperationException("Сообщение с запросом выгрузки удалено.");
+            var turn = current!.Turns[index];
+            var message = turn.Message with
+            {
+                Answer = JsonSerializer.SerializeToElement(answer, Json),
+                Export = new(file.FileName, turn.Context!.ExportFormat), ExportPending = false
+            };
+            current.Turns[index] = turn with { Message = message };
+            Publish(current, message, file);
+        }
+    }
+
+    private void Publish(Conversation chat, Message message, AssistantExportFile? export)
+    {
+        var path = ExportPath(chat.Id, message.Id);
+        if (export is not null) File.Move(export.Path, path);
+        try { Write(chat); }
+        catch
+        {
+            if (export is not null) TryDeleteFile(path);
+            throw;
+        }
     }
 
     internal Stream? OpenExport(string chatId, string turnId)
@@ -116,7 +135,7 @@ internal sealed class AssistantChat(string output)
         {
             RemoveLegacy(conversation);
             Write(conversation with { Turns = [] });
-            RemoveExports(conversation.Id);
+            RemoveExports(conversation);
         }
     }
 
@@ -132,13 +151,13 @@ internal sealed class AssistantChat(string output)
                 Write(InitialId, null); // Reserve the initial ID without restoring its history.
             }
             else File.Delete(ChatPath(conversation.Id));
-            RemoveExports(conversation.Id);
+            RemoveExports(conversation);
         }
     }
 
     private string LegacyPath => Path.Combine(directory, "history.json");
     private string ChatPath(string chatId) => Path.Combine(directory, $"chat-{chatId}.json");
-    private string ExportDirectory(string chatId) => Path.Combine(directory, "exports", chatId);
+    internal string ExportDirectory(string chatId) => Path.Combine(directory, "exports", chatId);
     private string ExportPath(string chatId, string turnId) => Path.Combine(ExportDirectory(chatId), turnId);
 
     private static bool IsId(string value) => Guid.TryParseExact(value, "N", out var id) && value == id.ToString("N");
@@ -151,14 +170,20 @@ internal sealed class AssistantChat(string output)
         File.Delete(LegacyPath);
     }
 
-    private void RemoveExports(string chatId)
+    private void CancelExport(Message message)
     {
-        var path = ExportDirectory(chatId);
+        if (message.ExportPending && message.JobId is { } id) jobs.Cancel(id);
+    }
+
+    private void RemoveExports(Conversation conversation)
+    {
+        foreach (var turn in conversation.Turns) CancelExport(turn.Message);
+        var path = ExportDirectory(conversation.Id);
         try { if (Directory.Exists(path)) Directory.Delete(path, recursive: true); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
     }
 
-    private static void TryDeleteFile(string path)
+    internal static void TryDeleteFile(string path)
     {
         try { File.Delete(path); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }

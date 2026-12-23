@@ -4,15 +4,17 @@ using System.Xml;
 
 namespace FinPlan;
 
-internal sealed record AssistantExportFile(byte[] Bytes, string FileName, int RowCount, string Description);
+internal sealed record AssistantExportFile(string Path, string FileName, long RowCount, string Description) : IDisposable
+{
+    public void Dispose() => AssistantChat.TryDeleteFile(Path);
+}
 
 internal static class AssistantExport
 {
-    private const int MaxRows = 25_000;
-    private sealed record Table(string Name, string Description, List<string[]> Rows, int[] NumberColumns);
+    private sealed record Table(string Name, string Description, IEnumerable<string[]> Rows, int[] NumberColumns);
 
     internal static AssistantExportFile Build(DemoSnapshot snapshot, Intent intent, DateOnly cutoff, DateOnly end,
-        string format, CancellationToken cancellation)
+        string format, CancellationToken cancellation, string directory)
     {
         cancellation.ThrowIfCancellationRequested();
         if (format is not ("csv" or "xlsx")) throw new InvalidDataException("Выберите формат CSV или XLSX.");
@@ -25,16 +27,21 @@ internal static class AssistantExport
         };
         cancellation.ThrowIfCancellationRequested();
 
-        using var stream = new MemoryStream();
-        if (format == "csv")
-            DocumentFiles.Csv(stream, table.Rows.Select(row => row.Select((cell, column) =>
-                table.NumberColumns.Contains(column) ? cell : CsvText(cell)).ToArray()));
-        else
-            DocumentFiles.Xlsx(stream, table.Rows, table.NumberColumns);
-        cancellation.ThrowIfCancellationRequested();
-        var currency = intent.Currency.ToLowerInvariant();
-        return new(stream.ToArray(), $"finplan-{table.Name}-{currency}-{DocumentFiles.Date(cutoff)}.{format}",
-            table.Rows.Count - 1, table.Description);
+        Directory.CreateDirectory(directory);
+        var path = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536);
+            var count = AssistantFileWriter.Write(stream, format, table.Rows, table.NumberColumns, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            var currency = intent.Currency.ToLowerInvariant();
+            return new(path, $"finplan-{table.Name}-{currency}-{DocumentFiles.Date(cutoff)}.{format}", count, table.Description);
+        }
+        catch
+        {
+            AssistantChat.TryDeleteFile(path);
+            throw;
+        }
     }
 
     private static Table Calendar(Dataset data, Intent intent, DateOnly cutoff, DateOnly end)
@@ -75,45 +82,35 @@ internal static class AssistantExport
         var status = overdue ? "overdue" : intent.Status is "paid" or "in_progress" ? intent.Status : "all";
         var description = overdue ? $"Просроченные обязательства на {Day(cutoff)}." : $"Реестр обязательств на {Day(cutoff)}.";
         if (filteredByDate) description += $" Даты в прогнозе с {Day(first)} по {Day(last)}.";
-        List<string[]> rows = [["ID обязательства", "Контрагент", "Направление", "Валюта", "Сумма", "Оплачено",
-            "Непогашенный остаток", "Срок оплаты", "Дата в прогнозе", "Статус", "ID договора", "Номер договора",
-            "ID счёта", "Номер счёта", "ID акта", "Номер акта"]];
-        var data = snapshot.Data;
-        var originalEnd = data.End;
-        var originalCutoff = data.Cutoff;
-        data.End = cutoff;
-        try
+        return new(overdue ? "overdue" : "obligations", description, Rows(), [4, 5, 6]);
+
+        IEnumerable<string[]> Rows()
         {
-            long cursor = 0;
-            while (true)
+            yield return ["ID обязательства", "Контрагент", "Направление", "Валюта", "Сумма", "Оплачено",
+                "Непогашенный остаток", "Срок оплаты", "Дата в прогнозе", "Статус", "ID договора", "Номер договора",
+                "ID счёта", "Номер счёта", "ID акта", "Номер акта"];
+            var data = snapshot.Data;
+            var originalEnd = data.End;
+            var originalCutoff = data.Cutoff;
+            data.Cutoff = data.End = cutoff;
+            try
             {
-                cancellation.ThrowIfCancellationRequested();
-                var page = CorpusApi.Page(snapshot, "obligations", cursor, MaxRows + 1, intent.Currency, status, day,
-                    intent.Query, cutoff);
-                if (!range && page.Total > MaxRows) throw TooManyRows();
-                foreach (var row in page.Obligations)
+                foreach (var row in CorpusApi.ExportObligations(snapshot, intent.Currency, status, day, intent.Query, cutoff, cancellation))
                 {
-                    cancellation.ThrowIfCancellationRequested();
                     if (range && (row.Status == "paid" || row.Expected < first || row.Expected > last)) continue;
-                    if (rows.Count > MaxRows) throw TooManyRows();
-                    rows.Add([XmlText(row.Id), XmlText(row.Counterparty), AssistantRead.Direction(row.Direction), row.Currency,
+                    yield return [XmlText(row.Id), XmlText(row.Counterparty), AssistantRead.Direction(row.Direction), row.Currency,
                         Money(row.Amount), Money(row.Paid), Money(row.Outstanding), DocumentFiles.Date(row.Due),
                         row.Status == "paid" ? "" : DocumentFiles.Date(row.Expected), AssistantRead.Status(row.Status),
                         XmlText(row.ContractId), XmlText(row.Contract), XmlText(row.InvoiceId), XmlText(row.Invoice),
-                        XmlText(row.ActId), XmlText(row.Act)]);
+                        XmlText(row.ActId), XmlText(row.Act)];
                 }
-                if (page.NextCursor is not { } next) break;
-                if (next <= cursor) throw new InvalidDataException("Не удалось выгрузить реестр целиком. Сузьте фильтр.");
-                cursor = next;
+            }
+            finally
+            {
+                data.Cutoff = originalCutoff;
+                data.End = originalEnd;
             }
         }
-        finally
-        {
-            data.Cutoff = originalCutoff;
-            data.End = originalEnd;
-        }
-
-        return new(overdue ? "overdue" : "obligations", description, rows, [4, 5, 6]);
     }
 
     private static Table Report(Dataset data, Intent intent, DateOnly cutoff)
@@ -177,13 +174,12 @@ internal static class AssistantExport
         if (intent.Query.Length > 0 || intent.Status is not ("" or "all")) throw new InvalidDataException(message);
     }
 
-    private static InvalidDataException TooManyRows() => new("В выгрузку помещается до 25 000 строк. Сузьте фильтр по дате, валюте или статусу.");
     private static string Day(DateOnly value) => value.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture);
     private static string Money(decimal value) => DocumentFiles.Number(FinanceCalculator.Money(value));
     private static string Currency(Intent intent) => intent.Currency == "TOTAL" ? "RUB" : intent.Currency;
     private static string RateNote(Intent intent) => intent.Currency == "TOTAL" ? " Суммы приведены к рублям по курсам набора." : "";
 
-    private static string CsvText(string text)
+    internal static string CsvText(string text)
     {
         var index = 0;
         while (index < text.Length && (char.IsWhiteSpace(text[index]) || char.GetUnicodeCategory(text[index]) == UnicodeCategory.Format))

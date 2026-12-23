@@ -47,22 +47,41 @@ internal static class AssistantIntent
         "home", "calendar", "obligations", "documents", "reader", "generation", "duplicates",
         "counterparties", "pnl", "cashflow"
     ];
-    // shortcut: only explicit currency-only follow-ups, with other requests interpreted by Ollama.
-    private static readonly Regex CurrencyFollowUp = new(
-        @"\A\s*(?:а\s+)?(?:теперь\s+)?(?:(?:покажи(?:те)?\s+)?то\s+же(?:\s+самое)?\s+)?(?:в\s+(?:(?<chf>CHF|(?:швейцарских\s+)?франках)|(?<gbp>GBP|фунтах(?:\s+стерлингов)?)|(?<rub>RUB|рублях|руб\.?)|TOTAL)|во\s+всех\s+валютах)\s*[?!.]*\s*\z",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
     private const string FileFormats = @"(?:csv|xlsx|excel|эксел[ьяею])";
     private const RegexOptions RequestPattern = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking;
-    private static readonly Regex FormatWord = new(@"\b" + FileFormats + @"\b", RequestPattern);
+    private static readonly Regex FormatWord = new(@"\b(?:и\s+)?(?:(?:в|как)\s+(?:(?:формате|файл)\s+)?)?(?<format>" + FileFormats + @")\b", RequestPattern);
     private static readonly Regex ExportWord = new(@"\b(?:выгруз\w*|экспорт\w*)\b", RequestPattern);
     private static readonly Regex FileRequest = new(@"\b(?:скача\w*|сохрани\w*|сделай\w*|подготов\w*|собер\w*|сформиру\w*)\b|\bв\s+(?:формате\s+)?" + FileFormats + @"\b", RequestPattern);
-    private static readonly Regex ExportFollowUp = new(
-        @"\A\s*(?:а\s+)?(?:теперь\s+)?(?:(?:выгрузи(?:те)?|экспортируй(?:те)?|скачай(?:те)?|сохрани(?:те)?|сделай(?:те)?|покажи(?:те)?)(?:\s+|\b))?(?:(?:это|то\s+же(?:\s+самое)?|(?:этот|предыдущий)\s+отч[её]т|последний\s+ответ)\s*)?(?:\s*(?:в\s+(?:формате\s+)?)?" + FileFormats + @")?\s*[?!.]*\s*\z",
-        RequestPattern);
+    private static readonly Regex Courtesy = new(@"\s*,?\s*\bпожалуйста\b\s*,?\s*", RequestPattern);
+    private const string Reference =
+        @"(?:(?:вс[её]\s+)?это|его|е[её]|их|то\s+же(?:\s+самое)?|последний\s+ответ|(?:этот\s+)?результат|" +
+        @"(?:эту(?:\s+же)?|текущую|ту\s+же)\s+(?:таблицу|выборку)|(?:все\s+)?(?:эти|те\s+же)\s+(?:данные|строки)|с\s+этими\s+данными|" +
+        @"(?<calendar>по\s+этому\s+календарю|данные\s+из\s+этого\s+календаря)|" +
+        @"(?<registry>эти\s+обязательства|по\s+этому\s+реестру|данные\s+из\s+этого\s+реестра)|" +
+        @"(?:этот(?:\s+же)?|текущий|предыдущий|тот\s+же)\s+" +
+        @"(?:(?<calendar>(?:плат[её]жный\s+)?календарь)|(?<registry>реестр(?:\s+обязательств)?)|отч[её]т))";
+    private static readonly Regex FollowUpPrefix = new(
+        @"\A\s*(?:а\s+)?(?:теперь\s+)?(?:(?:выгрузи|экспортируй|скачай|сохрани|сделай|покажи|выведи|сформируй)(?:те)?\b\s*)?(?:файл\b\s*)?" +
+        @"(?:(?<reference>" + Reference + @")\b\s*)?", RequestPattern);
+    private const string CurrencyNames =
+        @"(?:(?<CHF>CHF|(?:швейцарски[хм]\s+)?франка[хм])|(?<GBP>GBP|фунта[хм](?:\s+стерлингов)?)|" +
+        @"(?<RUB>RUB|рубля[хм]|руб)|(?<TOTAL>TOTAL|всех\s+валютах|всем\s+валютам|рубл[её]вом\s+эквиваленте))";
+    private static readonly Regex CurrencyFollowUp = new(
+        @"\A(?:(?:и|но|только)\s+)?(?:(?:во?|по)\s+)?(?:" + CurrencyNames + @"|(?<other>[a-z]{3}|евро|долларах))\z", RequestPattern);
+    private static readonly Regex CurrencyMention = new(@"\b" + CurrencyNames + @"\b", RequestPattern);
+    private static readonly Regex StatusFollowUp = new(
+        @"\b(?:только\s+)?(?:(?<paid>оплаченные)|(?<overdue>просроченные)|(?<in_progress>в\s+работе)|(?<all>все\s+статусы))\b", RequestPattern);
+    private const string Day = @"\d{1,4}(?:[./-]\d{1,2}(?:[./-]\d{1,4})?|\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?:\s+\d{4})?)";
+    private static readonly Regex PeriodFollowUp = new(
+        @"\b(?:(?:на|за)\s+" + Day + @"|(?<range>с\s+(?:" + Day + @"|\d{1,2})\s+по\s+" + Day + @"))\b", RequestPattern);
     private static readonly Regex DateMention = new(
         @"\b(?:\d{1,4}[./-]\d{1,2}|\d{4}\s*(?:г\.|год)|январ\w*|феврал\w*|март\w*|апрел\w*|ма[йяе]|июн\w*|июл\w*|август\w*|сентябр\w*|октябр\w*|ноябр\w*|декабр\w*|сегодня|вчера|завтра|недел\w*|месяц\w*|квартал\w*)\b",
         RequestPattern);
-    private static readonly Regex PriorExport = new(@"\b(?:это|этот|тот\s+же|то\s+же|предыдущ\w*|последний)\b", RequestPattern);
+    private static readonly Regex PriorExport = new(@"\b" + Reference + @"\b", RequestPattern);
+    private static readonly Regex SamePeriod = new(
+        @"\b(?:на|за)\s+(?:э?тот\s+же\s+период|э?ту\s+же\s+дату|(?:те|эти)\s+же\s+даты)\b", RequestPattern);
+    private static readonly Regex RelativePeriod = new(
+        @"\b(?:(?:этот|текущий|прошлый|предыдущий|последний)\s+(?:месяц|квартал|год)|(?:эту|текущую|прошлую|предыдущую|последнюю)\s+неделю)\b", RequestPattern);
 
     internal static bool CanExport(Intent? intent) =>
         intent?.Operation is "calendar" or "obligations" or "overdue" or "cashflow" or "pnl";
@@ -72,27 +91,74 @@ internal static class AssistantIntent
             or "documents" or "counterparties" or "duplicates" or "dataset" or "jobs" or "job_status" or "manual_payments") &&
         Valid(intent);
 
+    private static Match Extract(Regex pattern, ref string text)
+    {
+        var match = pattern.Match(text);
+        if (match.Success) text = text.Remove(match.Index, match.Length);
+        return match;
+    }
+
     public static async Task<Intent> Interpret(
         string question, string currency, DateOnly cutoff, DateOnly end, CancellationToken cancellation,
         Intent? previous = null, string? previousQuestion = null)
     {
         previous = previous is not null && AllowsContext(previous) ? previous with { Amount = "", Unit = "", ExportFormat = "" } : null;
-        var formatWord = FormatWord.Match(question);
-        var exportFollowUp = ExportFollowUp.IsMatch(question);
-        var exportFormat = ExportWord.IsMatch(question) || (formatWord.Success && (exportFollowUp || FileRequest.IsMatch(question)))
-            ? formatWord.Value.Equals("csv", StringComparison.OrdinalIgnoreCase) ? "csv" : "xlsx"
-            : "";
-        if (exportFormat.Length > 0 && exportFollowUp)
-            return previous is not null && CanExport(previous) ? previous with { ExportFormat = exportFormat }
-                : new("unsupported", currency, "", "", "", "", "", "", "", exportFormat);
-        if (CurrencyFollowUp.Match(question) is { Success: true } match)
+        // A short follow-up changes only named filters. A new subject goes through normal intent parsing.
+        var rest = Courtesy.Replace(question, " ");
+        var formatWord = Extract(FormatWord, ref rest);
+        var periodChange = Extract(PeriodFollowUp, ref rest);
+        var statusChange = Extract(StatusFollowUp, ref rest);
+        var prefix = Extract(FollowUpPrefix, ref rest);
+        rest = SamePeriod.Replace(rest, " ").Trim().Trim(',', '?', '!', '.').Trim();
+        var money = CurrencyFollowUp.Match(rest);
+        // An export that only names the displayed table keeps its filters. A different table is a new request.
+        var sameTable = rest.ToLowerInvariant() switch
         {
-            var requestedCurrency = match.Groups["chf"].Success ? "CHF"
-                : match.Groups["gbp"].Success ? "GBP" : match.Groups["rub"].Success ? "RUB" : "TOTAL";
-            if (previous is { Operation: "cash_gap" or "calendar" or "obligations" or "overdue" or "cashflow" or "pnl" or "manual_payments" })
-                return previous with { Currency = requestedCurrency };
-            return new("unsupported", requestedCurrency, "", "", "", "", "", "", "");
+            "календарь" or "платёжный календарь" or "платежный календарь" => previous?.Operation == "calendar",
+            "реестр" or "реестр обязательств" => previous?.Operation is "obligations" or "overdue",
+            "отчёт" or "отчет" => previous?.Operation is "cashflow" or "pnl",
+            "таблицу" or "выборку" => CanExport(previous),
+            _ => false
+        };
+        var followUp = rest.Length == 0 || money.Success || sameTable;
+        var exportFormat = ExportWord.IsMatch(question) || (formatWord.Success && (followUp || FileRequest.IsMatch(question)))
+            ? formatWord.Groups["format"].Value.Equals("csv", StringComparison.OrdinalIgnoreCase) ? "csv" : "xlsx"
+            : "";
+        Intent Unsupported() => new("unsupported", currency, "", "", "", "", "", "", "", exportFormat);
+        Intent? dated = null;
+        var range = periodChange.Groups["range"].Success;
+        if (followUp && (exportFormat.Length > 0 || money.Success || periodChange.Success || statusChange.Success))
+        {
+            var registry = previous?.Operation is "obligations" or "overdue";
+            if (!registry && !prefix.Groups["reference"].Success &&
+                (statusChange.Groups["overdue"].Success || statusChange.Groups["paid"].Success))
+            {
+                previous = new("obligations", currency, "", "", "", "", "", "", "");
+                previousQuestion = null;
+                registry = true;
+            }
+            if (previous is null || money.Groups["other"].Success) return Unsupported();
+            if (!CanExport(previous) && (exportFormat.Length > 0 || previous.Operation is not ("cash_gap" or "manual_payments")))
+                return Unsupported();
+            if (prefix.Groups["calendar"].Success && previous.Operation != "calendar") return Unsupported();
+            if ((prefix.Groups["registry"].Success || statusChange.Success) && !registry) return Unsupported();
+            var acceptsPeriod = exportFormat.Length > 0 || previous.Operation == "calendar" ||
+                (!range && (registry || previous.Operation == "cash_gap"));
+            if (periodChange.Success && !acceptsPeriod) return Unsupported();
+
+            var status = Statuses.FirstOrDefault(s => statusChange.Groups[s].Success) ?? previous.Status;
+            var next = previous with
+            {
+                Currency = Currencies.FirstOrDefault(c => money.Groups[c].Success) ?? previous.Currency,
+                Operation = statusChange.Success && status != "overdue" ? "obligations" : previous.Operation,
+                Status = status, ExportFormat = exportFormat
+            };
+            if (!periodChange.Success) return next;
+            dated = next;
         }
+
+        var relativePeriod = exportFormat.Length > 0 && RelativePeriod.IsMatch(question);
+        if (relativePeriod && !PriorExport.IsMatch(question)) previous = null;
 
         var schema = new
         {
@@ -193,12 +259,24 @@ internal static class AssistantIntent
             var content = envelope.RootElement.GetProperty("message").GetProperty("content").GetString();
             if (content is not null && JsonSerializer.Deserialize<Intent>(content, Json) is { } intent && Valid(intent))
             {
+                if (dated is not null)
+                {
+                    if (intent.Date.Length == 0 || (range && intent.EndDate.Length == 0)) return Unsupported();
+                    return dated with { Date = intent.Date, EndDate = range ? intent.EndDate : "",
+                        Mode = dated.Operation == "cash_gap" ? "date" : dated.Mode };
+                }
                 if (exportFormat.Length > 0)
                 {
-                    var period = DateMention.IsMatch(question) ? intent
-                        : previous?.Operation == intent.Operation && PriorExport.IsMatch(question) ? previous : null;
-                    return intent with { Query = intent.Query.Trim(), Date = period?.Date ?? "",
-                        EndDate = period?.EndDate ?? "", ExportFormat = exportFormat };
+                    if (relativePeriod && CanExport(intent) && (intent.Date.Length == 0 || intent.EndDate.Length == 0))
+                        throw new InvalidDataException("Укажите даты начала и конца периода для выгрузки.");
+                    var prior = previous?.Operation == intent.Operation && PriorExport.IsMatch(question) ? previous : null;
+                    var period = DateMention.IsMatch(question) ? intent : prior;
+                    return intent with
+                    {
+                        Currency = prior is not null && !CurrencyMention.IsMatch(question) ? prior.Currency : intent.Currency,
+                        Query = intent.Query.Trim(), Date = period?.Date ?? "", EndDate = period?.EndDate ?? "",
+                        ExportFormat = exportFormat
+                    };
                 }
                 if (previous is not null && intent.Operation is not ("navigate" or "unsupported") && !AllowsContext(intent))
                     return await Interpret(question, currency, cutoff, end, cancellation);

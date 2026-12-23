@@ -156,7 +156,7 @@ internal static class AssistantActions
     }
 
     private static AssistantConfirmation Job(FileJobView job) => new("Задание поставлено в очередь.", job.Id);
-    private static string Kind(string kind) => kind switch { "generation" => "Набор данных", "reading" => "Чтение", "import" => "Импорт", _ => kind };
+    private static string Kind(string kind) => kind switch { "generation" => "Набор данных", "reading" => "Чтение", "export" => "Выгрузка", "import" => "Импорт", _ => kind };
     private static string State(string state) => state switch { "queued" => "В очереди", "running" => "В работе", "succeeded" => "Готово", "cancelled" => "Отменено", "failed" => "Ошибка", _ => state };
     private static string Day(DateOnly date) => date.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture);
     private static string Display(decimal value) => value.ToString("N2", CultureInfo.GetCultureInfo("ru-RU"));
