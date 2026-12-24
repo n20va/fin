@@ -53,16 +53,60 @@ public static class CorpusApi
     }
     public static CorpusIndex Index(DemoSnapshot snapshot) => JsonSerializer.Deserialize<CorpusIndex>(File.ReadAllText(Path.Combine(snapshot.Directory, CorpusAccounting.CacheFile)), JsonFiles.Options) ?? throw new InvalidDataException("Нет индекса корпуса.");
 
-    private static void ApplyEdits(Dataset data, List<Operation> edits)
+    internal static void ApplyEdits(Dataset data, List<Operation> edits)
     {
         if (edits.Count > 100) throw new InvalidDataException("Слишком много демонстрационных оплат.");
         var ids = data.Operations.Select(t => t.Id).ToHashSet();
         foreach (var t in edits)
         {
+            if (t is null) throw new InvalidDataException("Неверная демонстрационная оплата.");
             var o = data.Obligations.SingleOrDefault(o => o.Id == t.Obligation);
             if (o is null || !t.Id.StartsWith("DEMO-PAY-", StringComparison.Ordinal) || !ids.Add(t.Id) || t.Amount <= 0 || decimal.Round(t.Amount, 2) != t.Amount || t.Date < data.OpeningDate || t.Date >= data.End || t.Currency != o.Currency || t.Account != o.Account || t.Direction != o.Direction || t.CounterpartyId != o.CounterpartyId || t.CashCategory != (o.Direction == "in" ? "customer_receipts" : "supplier_payments")) throw new InvalidDataException("Неверная демонстрационная оплата.");
             data.Operations.Add(t with { Source = "", Row = null });
             if (data.Operations.Where(p => p.Obligation == o.Id).Sum(p => p.Amount) > o.Amount) throw new InvalidDataException("Оплаты превышают сумму обязательства.");
+        }
+    }
+
+    internal static long? ExactObligationNumber(string query) =>
+        query.StartsWith("BO-", StringComparison.OrdinalIgnoreCase) && long.TryParse(query.AsSpan(3), out var number)
+        && query.Equals($"BO-{number:000000000}", StringComparison.OrdinalIgnoreCase) ? number : null;
+
+    private static bool MatchesObligation(Obligation o, string currency, string status, string day, string query) =>
+        (currency == "TOTAL" || o.Currency == currency) && (status == "all" || o.Status == status)
+        && (day == "all" || o.Status != "paid" && o.Expected.ToString("yyyy-MM-dd") == day)
+        && (query.Length == 0 || string.Join(' ', o.Id, o.CounterpartyId, o.Counterparty, o.InvoiceId, o.Invoice, o.ContractId, o.Contract, o.ActId, o.Act, o.Purpose)
+            .Contains(query, StringComparison.OrdinalIgnoreCase));
+
+    internal static IEnumerable<Obligation> ExportObligations(DemoSnapshot snapshot, string currency, string status,
+        string day, string query, DateOnly cutoff, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        var data = snapshot.Data;
+        FinanceCalculator.Calculate(data);
+        var number = ExactObligationNumber(query);
+        if (number is null)
+        {
+            foreach (var o in data.Obligations)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (MatchesObligation(o, currency, status, day, query)) yield return o;
+            }
+        }
+        if (data.Corpus is null) yield break;
+        cancellation.ThrowIfCancellationRequested();
+        var parts = Index(snapshot).Parts;
+        var first = number is long target ? parts.FindIndex(p => p.FirstId <= target && target <= p.LastId) : 0;
+        if (first < 0) yield break;
+        var exact = number.HasValue;
+        var cp = data.Corpus.Counterparties.ToDictionary(c => c.Id, c => c.Name);
+        for (var i = first; i < parts.Count; i++)
+        {
+            foreach (var o in ReadObligations(snapshot, parts[i], cutoff, cp, query.Length > 0 && !exact, cancellation))
+            {
+                if (exact && !o.Id.Equals(query, StringComparison.OrdinalIgnoreCase)) continue;
+                if (MatchesObligation(o, currency, status, day, query)) yield return o;
+            }
+            if (exact) yield break;
         }
     }
 
@@ -71,7 +115,7 @@ public static class CorpusApi
         var data = snapshot.Data; data.Cutoff = cutoff; FinanceCalculator.Calculate(data);
         var index = data.Corpus is null ? new CorpusIndex() : Index(snapshot);
         // An exact internal ID jumps directly to its part, including in a 50 GB dataset.
-        if (cursor == 0 && kind == "obligations" && query.StartsWith("BO-", StringComparison.OrdinalIgnoreCase) && long.TryParse(query.AsSpan(3), out var target))
+        if (cursor == 0 && kind == "obligations" && ExactObligationNumber(query) is long target)
         {
             var part = index.Parts.FirstOrDefault(p => p.FirstId <= target && target <= p.LastId);
             if (part is null) return new([], [], [], null, 0);
@@ -80,7 +124,7 @@ public static class CorpusApi
         var result = new CorpusPage([], [], [], null, null); long position = 0; var scannedParts = 0; var full = false;
         bool Currency(string c) => currency == "TOTAL" || c == currency;
         bool Match(string text) => text.Contains(query, StringComparison.OrdinalIgnoreCase);
-        bool Obligation(Obligation o) => Currency(o.Currency) && (status == "all" || o.Status == status) && (day == "all" || o.Status != "paid" && o.Expected.ToString("yyyy-MM-dd") == day) && Match(string.Join(' ', o.Id, o.Counterparty, o.Invoice, o.Contract, o.Purpose));
+        bool Obligation(Obligation o) => MatchesObligation(o, currency, status, day, query);
         bool Cash(Operation t) => Currency(t.Currency) && data.OpeningDate <= t.Date && t.Date < cutoff && t.CashCategory != "internal_transfer" && Match(t.Id + " " + t.Counterparty + " " + t.Purpose);
         bool Pnl(Accrual a) => Currency(a.Currency) && data.OpeningDate <= a.RecognizedDate && a.RecognizedDate < cutoff && Match(a.Id + " " + a.Counterparty + " " + a.Obligation);
         int Count() => result.Obligations.Count + result.Operations.Count + result.Accruals.Count;
@@ -125,17 +169,68 @@ public static class CorpusApi
         return result with { NextCursor = full ? position : null, Total = total };
     }
 
+    private static decimal Amount(string value) => decimal.Parse(value, CultureInfo.InvariantCulture);
+    private static DateOnly Date(string value) => DateOnly.ParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+    private static IEnumerable<Obligation> ReadObligations(DemoSnapshot snapshot, CorpusPart part, DateOnly cutoff,
+        Dictionary<string, string> cp, bool includePurpose, CancellationToken cancellation, List<Operation>? bank = null)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        string PathFor(string kind) => Path.Combine(snapshot.Directory, part.Files.Single(f => f.Kind == kind).Path);
+        var bankFile = part.Files.Single(f => f.Kind == "bank");
+        var bankSource = bankFile.Path;
+        var paid = new Dictionary<string, decimal>();
+        using (var rows = BulkRegister.Read(Path.Combine(snapshot.Directory, bankSource)).GetEnumerator())
+        {
+            if (!rows.MoveNext()) throw new InvalidDataException("Нет заголовка банковского реестра.");
+            var shift = rows.Current.SequenceEqual(DuplicateChecker.BankHeader) ? 1 : 0;
+            var rowNumber = 1;
+            while (rows.MoveNext())
+            {
+                cancellation.ThrowIfCancellationRequested();
+                rowNumber++;
+                var r = rows.Current;
+                var date = Date(r[1]);
+                var amount = Amount(r[6 + shift]);
+                var id = r[7 + shift];
+                if (snapshot.Data.OpeningDate <= date && date < cutoff) paid[id] = paid.GetValueOrDefault(id) + amount;
+                bank?.Add(new(r[0], date, r[2], r[3], r[4], cp[r[4]], r[5 + shift], amount, id, r[8 + shift], r[9 + shift]) { Source = bankSource, Row = rowNumber });
+            }
+            if (rowNumber - 1 != bankFile.Rows) throw new InvalidDataException("Число операций в выписке не совпадает с индексом.");
+        }
+        Dictionary<string, string>? invoices = null;
+        if (includePurpose)
+        {
+            invoices = [];
+            foreach (var r in BulkRegister.Read(PathFor("invoices")).Skip(1))
+            {
+                cancellation.ThrowIfCancellationRequested();
+                invoices.Add(r[0], r[11]);
+            }
+        }
+        long count = 0;
+        foreach (var r in BulkRegister.Read(PathFor("obligations")).Skip(1))
+        {
+            cancellation.ThrowIfCancellationRequested();
+            count++;
+            var amount = Amount(r[11]); var p = paid.GetValueOrDefault(r[0]); var due = Date(r[14]); var scheduled = Date(r[15]);
+            yield return new()
+            {
+                Id = r[0], Invoice = r[2], Contract = r[6], Act = r[4], InvoiceId = r[1], ContractId = r[5], ActId = r[3],
+                CounterpartyId = r[7], Counterparty = cp[r[7]], Currency = r[8], Account = r[9], Direction = r[10],
+                Amount = amount, Paid = p, Outstanding = amount - p, Due = due, ScheduledDate = scheduled,
+                Expected = scheduled < cutoff ? cutoff : scheduled, Status = p == amount ? "paid" : due < cutoff ? "overdue" : "in_progress",
+                Overdue = p < amount && due < cutoff, Purpose = invoices?[r[1]], Kind = "corpus"
+            };
+        }
+        if (count != part.Count) throw new InvalidDataException("Число обязательств в реестре не совпадает с индексом.");
+    }
+
     public static (List<Obligation>, List<Operation>, List<Accrual>) ReadPart(DemoSnapshot snapshot, CorpusPart part, DateOnly cutoff)
     {
         var cp = snapshot.Data.Corpus!.Counterparties.ToDictionary(c => c.Id, c => c.Name);
         string PathFor(string kind) => Path.Combine(snapshot.Directory, part.Files.Single(f => f.Kind == kind).Path);
-        var bankSource = part.Files.Single(f => f.Kind == "bank").Path; var bank = new List<Operation>();
-        var rows = BulkRegister.Read(PathFor("bank")); var legacy = rows.First().SequenceEqual(DuplicateChecker.BankHeader); var shift = legacy ? 1 : 0; var rowNumber = 1;
-        decimal Amount(string value) => decimal.Parse(value, CultureInfo.InvariantCulture);
-        DateOnly Date(string value) => DateOnly.ParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture);
-        foreach (var r in rows.Skip(1)) bank.Add(new(r[0], Date(r[1]), r[2], r[3], r[4], cp[r[4]], r[5 + shift], Amount(r[6 + shift]), r[7 + shift], r[8 + shift], r[9 + shift]) { Source = bankSource, Row = ++rowNumber });
-        var paid = bank.Where(t => snapshot.Data.OpeningDate <= t.Date && t.Date < cutoff).GroupBy(t => t.Obligation!).ToDictionary(g => g.Key, g => g.Sum(t => t.Amount));
-        var invoices = BulkRegister.Read(PathFor("invoices")).Skip(1).ToDictionary(r => r[0], r => r[11]);
+        var bank = new List<Operation>();
         var acts = BulkRegister.Read(PathFor("acts")).Skip(1).ToDictionary(r => r[7]);
         var contractPath = part.Files.Single(f => f.Kind == "contracts").Path;
         var contractSources = BulkRegister.Read(PathFor("contracts")).Skip(1).ToDictionary(r => r[0], _ => contractPath);
@@ -151,10 +246,13 @@ public static class CorpusApi
             throw new InvalidDataException("Не найден источник договора корпуса.");
         }
         var obligations = new List<Obligation>(); var accruals = new List<Accrual>();
-        foreach (var r in BulkRegister.Read(PathFor("obligations")).Skip(1))
+        foreach (var o in ReadObligations(snapshot, part, cutoff, cp, true, CancellationToken.None, bank))
         {
-            var amount = Amount(r[11]); var p = paid.GetValueOrDefault(r[0]); var due = Date(r[14]); var scheduled = Date(r[15]); var a = acts[r[0]];
-            obligations.Add(new() { Id = r[0], Invoice = r[2], Contract = r[6], Act = r[4], InvoiceId = r[1], ContractId = r[5], ActId = r[3], CounterpartyId = r[7], Counterparty = cp[r[7]], Currency = r[8], Account = r[9], Direction = r[10], Amount = amount, Paid = p, Outstanding = amount - p, Due = due, ScheduledDate = scheduled, Expected = scheduled < cutoff ? cutoff : scheduled, Status = p == amount ? "paid" : due < cutoff ? "overdue" : "in_progress", Overdue = p < amount && due < cutoff, RecognizedDate = Date(a[8]), PnlCategory = a[9], Purpose = invoices[r[1]], Sources = part.Files.Select(f => f.Kind == "contracts" ? ContractSource(r[5]) : f.Path).ToList(), Kind = "corpus" });
+            var a = acts[o.Id];
+            o.RecognizedDate = Date(a[8]);
+            o.PnlCategory = a[9];
+            o.Sources = part.Files.Select(f => f.Kind == "contracts" ? ContractSource(o.ContractId!) : f.Path).ToList();
+            obligations.Add(o);
             accruals.Add(new(a[0] + " / " + a[1], Date(a[8]), a[9], Amount(a[11]), a[10], cp[a[6]], a[7], part.Files.Single(f => f.Kind == "acts").Path));
         }
         return (obligations, bank, accruals);
